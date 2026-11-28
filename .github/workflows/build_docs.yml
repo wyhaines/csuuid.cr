@@ -10,9 +10,11 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
     - name: Download source
-      uses: actions/checkout@v2
+      uses: actions/checkout@v7
     - name: Install Crystal
       uses: crystal-lang/install-crystal@v1
     - name: Install dependencies
@@ -20,9 +22,8 @@ jobs:
     - name: Build docs
       run: crystal docs
     - name: Deploy docs
-      uses: JamesIves/github-pages-deploy-action@3.7.1
+      uses: JamesIves/github-pages-deploy-action@v4
       with:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        BRANCH: gh-pages
-        FOLDER: docs
-        SINGLE_COMMIT: true
+        branch: gh-pages
+        folder: docs
+        single-commit: true
