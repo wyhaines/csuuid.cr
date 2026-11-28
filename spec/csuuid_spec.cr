@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "wait_group"
 
 CHECKUUID = /^(........)-(....)-(....)-(....)-(............)/
 
@@ -14,9 +15,19 @@ describe CSUUID do
   end
 
   it "creates a CSUUID from another CSUUID" do
-    uuid_1 = CSUUID.new
-    uuid_2 = CSUUID.new(uuid_1)
-    uuid_1.should eq uuid_2
+    original = CSUUID.new("000225c1-7d04-2b77-a940-79f659ccb685")
+    copy = CSUUID.new(original)
+    copy.should eq original
+
+    original.bytes[15] = 0xff_u8
+
+    copy.to_s.should eq "000225c1-7d04-2b77-a940-79f659ccb685"
+  end
+
+  it "copies the raw bytes of a UUID" do
+    uuid = UUID.new("01234567-89ab-cdef-0123-456789abcdef")
+    uuid.hexstring.should eq "0123456789abcdef0123456789abcdef"
+    CSUUID.new(uuid).bytes.hexstring.should eq "0123456789abcdef0123456789abcdef"
   end
 
   it "creates a CSUUID from another CSUUID string" do
@@ -33,6 +44,30 @@ describe CSUUID do
   it "generates a UUID from an explicit second/nanosecond displacement and explicit identifier" do
     uuid = CSUUID.new(seconds: 9223372036, nanoseconds: 729262400, identifier: "79f659ccb685")
     uuid.to_s.should match /000225c1-7d04-2b77-a940-79f659ccb685/
+  end
+
+  it "pads short hex identifiers on the right and truncates long ones" do
+    CSUUID.new(seconds: 9223372036_i64, nanoseconds: 729262400, identifier: "abcd")
+      .to_s.should eq "000225c1-7d04-2b77-a940-abcd00000000"
+    CSUUID.new(seconds: 9223372036_i64, nanoseconds: 729262400, identifier: "abcdef12")
+      .to_s.should eq "000225c1-7d04-2b77-a940-abcdef120000"
+    CSUUID.new(seconds: 9223372036_i64, nanoseconds: 729262400, identifier: "79f659ccb685ffff")
+      .to_s.should eq "000225c1-7d04-2b77-a940-79f659ccb685"
+  end
+
+  it "truncates a long slice identifier to six bytes" do
+    identifier = Bytes[0x79, 0xf6, 0x59, 0xcc, 0xb6, 0x85, 0xff, 0xff]
+
+    CSUUID.new(seconds: 9223372036_i64, nanoseconds: 729262400, identifier: identifier)
+      .to_s.should eq "000225c1-7d04-2b77-a940-79f659ccb685"
+    CSUUID.new(identifier: identifier).bytes[10, 6].hexstring.should eq "79f659ccb685"
+  end
+
+  it "pads a short slice identifier on the right with zeros" do
+    identifier = Bytes[0xab, 0xcd]
+
+    CSUUID.new(seconds: 9223372036_i64, nanoseconds: 729262400, identifier: identifier)
+      .to_s.should eq "000225c1-7d04-2b77-a940-abcd00000000"
   end
 
   it "generates a UUID from a timestamp, with or without an explicit identifier" do
@@ -58,7 +93,7 @@ describe CSUUID do
 
   it "generates a UUID with the current time, but a random identifier, if initialized with no input" do
     uuid1 = CSUUID.new
-    sleep 1.1
+    sleep 1.1.seconds
     uuid2 = CSUUID.new
 
     match_1 = CHECKUUID.match(uuid1.to_s)
@@ -81,6 +116,18 @@ describe CSUUID do
     )
   end
 
+  it "reads updated timestamp fields after the bytes change" do
+    uuid = CSUUID.new(seconds: 9223372036_i64, nanoseconds: 729262400)
+    uuid.timestamp
+    uuid.utc
+
+    uuid.bytes[0, 4].fill(0_u8)
+
+    uuid.seconds_and_nanoseconds.should eq({9223372036_i64, 0})
+    uuid.timestamp.nanosecond.should eq 0
+    uuid.utc.nanosecond.should eq 0
+  end
+
   it "can produce two unique CSUUIDs consecutively" do
     uuid1 = CSUUID.unique
     uuid2 = CSUUID.unique
@@ -90,6 +137,20 @@ describe CSUUID do
   it "can generate a long sequence of unique CSUUIDs" do
     uuids = CSUUID.generate(10000)
     uuids.uniq.size.should eq uuids.size
+  end
+
+  it "compares and hashes by bytes after reading timestamps" do
+    a = CSUUID.new(seconds: 9223372036_i64, nanoseconds: 729262400, identifier: "79f659ccb685")
+    b = CSUUID.new("000225c1-7d04-2b77-a940-79f659ccb685")
+    different = CSUUID.new("000225c1-7d04-2b77-a940-79f659ccb686")
+
+    a.timestamp
+    a.utc
+
+    a.should eq b
+    a.hash.should eq b.hash
+    [a, b].uniq.size.should eq 1
+    a.should_not eq different
   end
 
   it "can compare CSUUIDs via <=>" do
@@ -149,6 +210,42 @@ describe CSUUID do
       benchmark.report("CSUUID.unique") { CSUUID.unique }
       benchmark.report("CSUUID.new") { CSUUID.new }
       benchmark.report("UUID.v7") { UUID.v7 }
+    end
+  end
+
+  it "uses ISAAC safely across threads" do
+    previous_prng = CSUUID.prng
+    begin
+      CSUUID.prng = Random::ISAAC.new
+      worker_count = 8
+      iterations = 30_000
+      context = Fiber::ExecutionContext::Parallel.new("csuuid stress", worker_count)
+      ready = WaitGroup.new(worker_count)
+      finished = WaitGroup.new(worker_count)
+      unique_ids = Array.new(worker_count) { Array(CSUUID).new(iterations) }
+      errors = Array(Exception?).new(worker_count, nil)
+
+      worker_count.times do |index|
+        context.spawn do
+          ready.done
+          ready.wait
+          iterations.times do
+            CSUUID.new
+            unique_ids[index] << CSUUID.unique
+            CSUUID.new(Time.utc)
+          end
+        rescue error
+          errors[index] = error
+        ensure
+          finished.done
+        end
+      end
+
+      finished.wait
+      errors.compact.map { |error| "#{error.class}: #{error.message}" }.should be_empty
+      unique_ids.flatten.uniq!.size.should eq worker_count * iterations
+    ensure
+      CSUUID.prng = previous_prng
     end
   end
 end

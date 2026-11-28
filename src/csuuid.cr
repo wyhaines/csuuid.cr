@@ -35,16 +35,16 @@ require "crystal/spin_lock"
 #
 # Thus, the byte structure of a CSUUID is as follows:
 #
-# An argument could be made for decreasing the nanosecond resolution to something
-# more granular, and adding those bytes to the identifier/entropy portion of the
-# ID, but as designed this structure allows for very precise sorting of the IDs.
-#
 # ```plain
 # +-------------+-----------------+------------+
 # | nanoseconds |     seconds     | identifier |
-# |    0..3     |      4..10      |   11..15   |
+# |    0..3     |      4..9       |   10..15   |
 # +-------------+-----------------+------------+
 # ```
+#
+# An argument could be made for decreasing the nanosecond resolution to something
+# more granular, and adding those bytes to the identifier/entropy portion of the
+# ID, but as designed this structure allows for very precise sorting of the IDs.
 #
 # The representational structure of the CSUUID, however, is itself sortable, as are the objects themselves.
 #
@@ -58,15 +58,13 @@ struct CSUUID
   # It defaults to `Random::ISAAC`.
   class_property prng : Random = Random::ISAAC.new
   @@mutex = Crystal::SpinLock.new
+  # Serialize PRNG access. When both locks are needed, acquire @@mutex first.
   @@isaac_mutex = Crystal::SpinLock.new
   @@unique_identifier : Slice(UInt8) = Slice(UInt8).new(6, 0)
   @@unique_seconds_and_nanoseconds : Tuple(Int64, Int32) = {0_i64, 0_i32}
 
   # A getter to allow access to the raw byte buffer for the CSUUID.
   getter bytes : Slice(UInt8) = Slice(UInt8).new(16)
-  @seconds_and_nanoseconds : Tuple(Int64, Int32)?
-  @timestamp : Time?
-  @utc : Time?
   @location : Time::Location = Time::Location.local
 
   # Generate a guaranteed unique (for this process) CSUUID.
@@ -78,7 +76,7 @@ struct CSUUID
         increment_unique_identifier
       else
         @@unique_seconds_and_nanoseconds = {t.internal_seconds, t.internal_nanoseconds}
-        @@unique_identifier = prng.random_bytes(6)
+        @@unique_identifier = @@isaac_mutex.sync { prng.random_bytes(6) }
       end
 
       new(
@@ -114,15 +112,19 @@ struct CSUUID
   def initialize(uuid : String)
     hb = uuid.tr("-", "").hexbytes
     @bytes[0..3].copy_from(hb[6..9])
-    @bytes[4..10].copy_from(hb[0..5])
+    @bytes[4..9].copy_from(hb[0..5])
     @bytes[10..15].copy_from(hb[10..15])
   end
 
-  # Create a new CSUUID from a given UUID or CSUUID object. If the object is a CSUUID,
-  # the new CSUUID will be a copy of the original. If the object is a traditional UUID,
-  # the new CSUUID will have a different byte order from the original.
-  def initialize(uuid : UUID | CSUUID)
-    @bytes = uuid.bytes
+  # Copy the raw bytes of a UUID and interpret them using the CSUUID layout.
+  def initialize(uuid : UUID)
+    bytes = uuid.bytes
+    @bytes = bytes.to_slice.dup
+  end
+
+  # Create a new CSUUID with a copy of the original's bytes.
+  def initialize(uuid : CSUUID)
+    @bytes = uuid.bytes.dup
   end
 
   # Create a new CSUUID from the given seconds, nanoseconds, and optional identifier/entropy.
@@ -137,42 +139,30 @@ struct CSUUID
 
   # Create a new CSUUID from the given identifier/entropy value alone.
   def initialize(identifier : Slice(UInt8) | Nil = nil)
-    identifier ||= CSUUID.prng.random_bytes(6)
     t = Time.utc
     initialize_impl(t.internal_seconds, t.internal_nanoseconds, identifier)
   end
 
   private def initialize_impl(seconds : Int64, nanoseconds : Int32, identifier : Slice(UInt8) | String | Nil)
-    id = if identifier.is_a?(String)
-           buf = Slice(UInt8).new(6)
-           number_of_bytes = identifier.size < 6 ? identifier.size : 6
-           buf[0, number_of_bytes].copy_from(identifier.hexbytes[0, number_of_bytes])
-           buf
-         else
-           identifier
-         end
+    id = identifier.is_a?(String) ? identifier.hexbytes : identifier
 
     IO::ByteFormat::BigEndian.encode(seconds, @bytes[2, 8])
     IO::ByteFormat::BigEndian.encode(nanoseconds, @bytes[0, 4])
-    @@isaac_mutex.sync do
-      # Random::ISAAC.random_bytes doesn't appear to be threadsafe.
-      # It sometimes dies ugly in multithreaded code, so we need a
-      # lock in this one tiny little space to avoid that.
-      # Check if this is still the case post Crystal 1.4.0,
-      # and if it is, fix Crypt::ISAAC and send in a PR.
-      @bytes[10, 6].copy_from(id || CSUUID.prng.random_bytes(6))
-    end
+
+    # Random::ISAAC#random_bytes isn't threadsafe: concurrent calls can
+    # raise IndexError (still true as of Crystal 1.22.3), so every
+    # prng.random_bytes call goes through @@isaac_mutex. Worth fixing
+    # in Random::ISAAC and sending upstream as a PR.
+    id ||= @@isaac_mutex.sync { CSUUID.prng.random_bytes(6) }
+    @bytes[10, 6].copy_from(id[0, Math.min(id.size, 6)])
   end
 
   # This returns a tuple containing the seconds since the epoch as well
   # as the nanoseconds in the current second for the UUID.
   def seconds_and_nanoseconds : Tuple(Int64, Int32)
-    sns = @seconds_and_nanoseconds
-    return sns if !sns.nil?
-
     long_seconds = Slice(UInt8).new(8)
     long_seconds[2, 6].copy_from(@bytes[4, 6])
-    @seconds_and_nanoseconds = {
+    {
       IO::ByteFormat::BigEndian.decode(Int64, long_seconds),
       IO::ByteFormat::BigEndian.decode(Int32, @bytes[0, 4]),
     }
@@ -180,18 +170,14 @@ struct CSUUID
 
   # Return a Time object representing the timestamp encoded into the UUID as local time.
   def timestamp : Time
-    ts = @timestamp
-    return ts unless ts.nil?
-    sns = seconds_and_nanoseconds
-    @timestamp = Time.new(seconds: sns[0], nanoseconds: sns[1], location: @location)
+    seconds, nanoseconds = seconds_and_nanoseconds
+    Time.new(seconds: seconds, nanoseconds: nanoseconds, location: @location)
   end
 
   # Return a Time object representing the timestamp encoded into the UUID as UTC time.
   def utc : Time
-    u = @utc
-    return u unless u.nil?
-    sns = seconds_and_nanoseconds
-    @utc = Time.utc(seconds: sns[0], nanoseconds: sns[1])
+    seconds, nanoseconds = seconds_and_nanoseconds
+    Time.utc(seconds: seconds, nanoseconds: nanoseconds)
   end
 
   # Return the String representation of the UUID.
@@ -199,6 +185,8 @@ struct CSUUID
     hs = @bytes.hexstring
     io << "#{hs[8..15]}-#{hs[16..19]}-#{hs[0..3]}-#{hs[4..7]}-#{hs[20..31]}"
   end
+
+  def_equals_and_hash @bytes
 
   # Compare two CSUUID objects, returning -1 if the first is less than the second,
   # 0 if they are equal, and 1 if the first is greater than the second.
