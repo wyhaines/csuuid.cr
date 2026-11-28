@@ -27,7 +27,7 @@ The byte structure of the CSUUID is:
 ``` 
 +-------------+-----------------+------------+
 | nanoseconds |     seconds     | identifier |
-|    0..3     |      4..10      |   11..15   |
+|    0..3     |      4..9       |   10..15   |
 +-------------+-----------------+------------+
 ```
 
@@ -37,6 +37,14 @@ The representational structure of the CSUUID, however, is itself sortable, as ar
 .00.0e.d9.eb.-.7e.05.-.08.ae.-.f2.9c.-.df.18.10.1c.4a.dc.
 ^      seconds       ^  nanoseconds  ^identifier/entropy^
 ```
+
+## CSUUID and UUIDv7
+
+CSUUID predates UUIDv7. It was written in early 2021, about three years before [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562) standardized UUIDv7 in May 2024. Both put a timestamp at the front of the UUID so that IDs sort by creation time.
+
+The main difference is resolution. A UUIDv7 timestamp is in milliseconds and the rest of the ID is random, so UUIDv7s generated within the same millisecond sort in arbitrary order. RFC 9562 allows implementations to spend some of the random bits on sub-millisecond precision, but Crystal's `UUID.v7` doesn't. CSUUID stores nanoseconds, so IDs sort in the order they were generated. Within a process, `CSUUID.unique` keeps that order even for IDs generated in the same nanosecond.
+
+CSUUID also doesn't set the RFC 9562 version and variant bits. Code that checks a UUID's version won't recognize a CSUUID as a UUIDv7.
 
 
 ## Installation
