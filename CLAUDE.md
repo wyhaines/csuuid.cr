@@ -9,7 +9,8 @@ A Crystal shard providing `CSUUID`, a UUID variant that embeds a high-resolution
 ## Commands
 
 ```sh
-shards install                    # install dependencies into lib/ (also builds bin/ameba)
+shards install                    # install dependencies into lib/
+mkdir -p bin && crystal build -o bin/ameba lib/ameba/bin/ameba.cr  # build the linter (ameba >= 1.7 no longer does this on install)
 crystal spec -t -s                # full test suite (matches CI)
 crystal spec spec/csuuid_spec.cr  # one file
 crystal spec -e "creates a UUID randomly"  # one example by name
@@ -20,7 +21,7 @@ crystal docs                      # build API docs into docs/
 crystal run -p -s -t --release benchmark.cr   # benchmark vs stdlib UUID
 ```
 
-The CI workflow (`.github/workflows/ci.yml`) is the source of truth for what must pass: `crystal spec -t -s`, `crystal tool format --check`, and `bin/ameba`. The full suite takes about 20 seconds, almost all of it a `Benchmark.ips` block comparing against `UUID.v7`. Its table and the "benchmarking without the `--release` flag" warning are expected output. Use `-e` to skip it while iterating.
+The CI workflow (`.github/workflows/ci.yml`) is the source of truth for what must pass: `crystal spec -t -s`, `crystal tool format --check`, and `bin/ameba`. `shard.lock` is gitignored, so CI resolves dependencies fresh on every run and can pick up newer versions than your local `lib/`. A stale local `bin/ameba` can pass while CI fails. If CI and local results disagree, run `shards update` and rebuild ameba. GitHub disables the scheduled CI workflow after 60 days of repository inactivity. Re-enable it with `gh workflow enable ci.yml`. The full suite takes about 20 seconds, almost all of it a `Benchmark.ips` block comparing against `UUID.v7`. Its table and the "benchmarking without the `--release` flag" warning are expected output. Use `-e` to skip it while iterating.
 
 The PCG32 and benchmark examples set `CSUUID.prng = Random::PCG32.new` globally and never restore it, so any example that runs after them is not using the default ISAAC generator. That's why the multithreaded stress example ("uses ISAAC safely across threads") sets ISAAC itself and restores the old generator in an `ensure`. PCG32 doesn't crash under races, so that example would pass even with the locking broken.
 

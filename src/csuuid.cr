@@ -128,22 +128,22 @@ struct CSUUID
   end
 
   # Create a new CSUUID from the given seconds, nanoseconds, and optional identifier/entropy.
-  def initialize(seconds : Int64, nanoseconds : Int32, identifier : Slice(UInt8) | String | Nil = nil)
+  def initialize(seconds : Int64, nanoseconds : Int32, identifier : Slice(UInt8) | String? = nil)
     initialize_impl(seconds, nanoseconds, identifier)
   end
 
   # Create a new CSUUID from the given Time object and optional identifier/entropy.
-  def initialize(timestamp : Time, identifier : Slice(UInt8) | String | Nil = nil)
+  def initialize(timestamp : Time, identifier : Slice(UInt8) | String? = nil)
     initialize_impl(timestamp.internal_seconds, timestamp.internal_nanoseconds, identifier)
   end
 
   # Create a new CSUUID from the given identifier/entropy value alone.
-  def initialize(identifier : Slice(UInt8) | Nil = nil)
+  def initialize(identifier : Slice(UInt8)? = nil)
     t = Time.utc
     initialize_impl(t.internal_seconds, t.internal_nanoseconds, identifier)
   end
 
-  private def initialize_impl(seconds : Int64, nanoseconds : Int32, identifier : Slice(UInt8) | String | Nil)
+  private def initialize_impl(seconds : Int64, nanoseconds : Int32, identifier : Slice(UInt8) | String?)
     id = identifier.is_a?(String) ? identifier.hexbytes : identifier
 
     IO::ByteFormat::BigEndian.encode(seconds, @bytes[2, 8])
